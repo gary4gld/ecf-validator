@@ -16,7 +16,7 @@ import { isValidRNC } from './format-checks'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-interface RNCApiResponse {
+export interface RNCApiResponse {
   error:                  boolean
   codigo_http:            number
   mensaje:                string
@@ -29,6 +29,13 @@ interface RNCApiResponse {
   categoria?:             string
   rnc_consultado?:        string
 }
+
+/**
+ * Injectable RNC lookup. The browser uses the /api/rnc proxy (default); the
+ * server calls Megaplus directly. Resolves the parsed record, or null on
+ * timeout / connection error / non-JSON (surfaced as a non-blocking note).
+ */
+export type RncFetcher = (rnc: string, timeoutMs: number) => Promise<RNCApiResponse | null>
 
 // ── Internals ─────────────────────────────────────────────────────────────────
 
@@ -210,7 +217,8 @@ async function checkSingleRNC(
   rnc: string,
   isEmitter: boolean,
   timeoutMs: number,
-  raw: string
+  raw: string,
+  fetcher: RncFetcher
 ): Promise<ValidationIssue[]> {
   // If the RNC doesn't pass checksum, format-checks.ts already flagged it.
   // Skip the registry call to avoid a redundant second error card.
@@ -218,7 +226,7 @@ async function checkSingleRNC(
 
   const issues: ValidationIssue[] = []
 
-  const data = await queryRNC(rnc, timeoutMs)
+  const data = await fetcher(rnc, timeoutMs)
 
   // Network error or timeout
   if (data === null) {
@@ -307,7 +315,8 @@ async function checkSingleRNC(
 export async function checkRNCRegistry(
   raw: string,
   invoiceType: InvoiceType,
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  fetcher: RncFetcher = queryRNC
 ): Promise<ValidationIssue[]> {
   _regCounter = 0
 
@@ -317,11 +326,11 @@ export async function checkRNCRegistry(
   const checks: Promise<ValidationIssue[]>[] = []
 
   if (rncEmisor) {
-    checks.push(checkSingleRNC('RNCEmisor', rncEmisor, true, timeoutMs, raw))
+    checks.push(checkSingleRNC('RNCEmisor', rncEmisor, true, timeoutMs, raw, fetcher))
   }
 
   if (rncComprador) {
-    checks.push(checkSingleRNC('RNCComprador', rncComprador, false, timeoutMs, raw))
+    checks.push(checkSingleRNC('RNCComprador', rncComprador, false, timeoutMs, raw, fetcher))
   }
 
   if (checks.length === 0) return []

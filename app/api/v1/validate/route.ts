@@ -17,15 +17,20 @@
  * expansion), caps the body size, and never persists or logs invoice content —
  * only request metadata. Open CORS so it's callable from anywhere.
  *
- * v1 is deterministic and offline: it does not perform the DGII RNC registry
- * lookup. (A future opt-in flag will add it.)
+ * By default v1 is deterministic and offline. Pass ?registry=1 to also run the
+ * DGII RNC registry lookup (emisor + comprador) — it reaches out to Megaplus,
+ * so it has its own timeout and degrades gracefully (a "couldn't verify" note
+ * plus registry.status="unavailable") rather than failing the request.
  */
 import { NextRequest, NextResponse } from 'next/server'
 import { ensureServerDom } from '@/lib/server/server-dom'
 import { rateLimit, RATE_LIMIT_MAX } from '@/lib/server/rate-limit'
 import { buildParsed } from '@/lib/run-validation'
 import { validate } from '@/lib/validators/validator'
-import { buildValidationResult } from '@/lib/validate-result'
+import { checkRNCRegistry, type RncFetcher } from '@/lib/validators/registry-checks'
+import { fetchRncDirect } from '@/lib/server/rnc-lookup'
+import { buildValidationResult, type RegistryInfo } from '@/lib/validate-result'
+import type { ValidationIssue } from '@/lib/types'
 
 export const runtime = 'nodejs' // jsdom needs Node APIs
 export const dynamic = 'force-dynamic'
@@ -33,6 +38,14 @@ export const maxDuration = 15 // backstop; a synchronous parse can't be interrup
 
 /** Max request body, well under Vercel's platform limit (~4.5 MB). */
 const MAX_BYTES = 2_000_000
+
+/** Per-RNC timeout for the optional registry lookup (emisor + comprador run in parallel). */
+const REGISTRY_TIMEOUT_MS = 5000
+
+function registryRequested(request: NextRequest): boolean {
+  const v = (request.nextUrl.searchParams.get('registry') ?? '').toLowerCase()
+  return v === '1' || v === 'true' || v === 'yes'
+}
 
 const CORS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -149,9 +162,41 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const parsed = buildParsed(xml)
     const issues = validate(parsed)
-    const result = buildValidationResult(parsed, issues)
 
-    // Privacy-safe log: metadata only, never the XML body.
+    // Optional DGII registry lookup (?registry=1). Reaches Megaplus directly;
+    // never allowed to fail the request — a wrapped fetcher tracks outcomes so
+    // we can report ok vs unavailable, and lookup failures become non-blocking
+    // notes inside checkRNCRegistry.
+    let registry: RegistryInfo = { requested: false, status: 'skipped' }
+    let registryIssues: ValidationIssue[] = []
+    if (registryRequested(request)) {
+      let attempts = 0
+      let failures = 0
+      const tracking: RncFetcher = async (rnc, t) => {
+        attempts++
+        const record = await fetchRncDirect(rnc, t)
+        if (record === null) failures++
+        return record
+      }
+      try {
+        registryIssues = await checkRNCRegistry(
+          xml,
+          parsed.invoiceType,
+          REGISTRY_TIMEOUT_MS,
+          tracking,
+        )
+      } catch {
+        registryIssues = []
+        attempts = Math.max(attempts, 1)
+        failures = Math.max(failures, 1)
+      }
+      const status = attempts > 0 && failures === attempts ? 'unavailable' : 'ok'
+      registry = { requested: true, status }
+    }
+
+    const result = buildValidationResult(parsed, [...issues, ...registryIssues], registry)
+
+    // Privacy-safe log: metadata only, never the XML body or RNC values.
     console.log(
       JSON.stringify({
         at: 'api/v1/validate',
@@ -159,6 +204,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         bytes: bytes.byteLength,
         invoiceType: result.invoiceType,
         findings: result.findings.length,
+        registry: result.registry.status,
       }),
     )
 

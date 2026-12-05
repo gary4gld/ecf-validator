@@ -28,6 +28,20 @@ export interface ApiFinding {
   message: string
 }
 
+/**
+ * State of the optional DGII RNC registry lookup.
+ *   skipped     — not requested (the default, deterministic path)
+ *   ok          — requested and performed (results, if any, are in `findings`)
+ *   unavailable — requested but the registry couldn't be reached; validation
+ *                 still returned, registry findings are absent/non-blocking
+ */
+export type RegistryStatus = 'skipped' | 'ok' | 'unavailable'
+
+export interface RegistryInfo {
+  requested: boolean
+  status: RegistryStatus
+}
+
 export interface ValidationResult {
   schemaVersion: string
   /** True when there are no error- or discrepancy-level findings. A structural
@@ -35,6 +49,7 @@ export interface ValidationResult {
   valid: boolean
   invoiceType: string | null
   hasSignature: boolean
+  registry: RegistryInfo
   counts: Record<ApiSeverity, number>
   findings: ApiFinding[]
 }
@@ -42,6 +57,7 @@ export interface ValidationResult {
 export function buildValidationResult(
   parsed: ParsedXml,
   issues: ValidationIssue[],
+  registry: RegistryInfo = { requested: false, status: 'skipped' },
 ): ValidationResult {
   const findings: ApiFinding[] = issues.map((i) => ({
     severity: SEVERITY_LABEL[i.severity],
@@ -64,6 +80,7 @@ export function buildValidationResult(
     valid: counts.error === 0 && counts.discrepancy === 0,
     invoiceType: parsed.invoiceType === 'unknown' ? null : parsed.invoiceType,
     hasSignature: parsed.hasSignature,
+    registry,
     counts,
     findings,
   }
